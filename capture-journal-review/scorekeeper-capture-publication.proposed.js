@@ -65,6 +65,11 @@ async function sourceObservation(tx,slot,j,config){
  return {sourceGameId:g.sourceGameId,sourceStamp:stampFor(g,config)};
 }
 async function currentLink(tx,slot,config,assigned){
+ // The separately proposed emergency relation is optional until independently
+ // authorized. Once present, unknown permissions/read failures deny current
+ // evidence; a quarantine never fabricates permanent invalidation.
+ const emergency=one(await tx.query("SELECT to_regclass('public.scorekeeper_source_emergency_quarantines')::text AS relation"));
+ if(!emergency)return null;if(emergency.relation!==null&&one(await tx.query('SELECT request_id FROM public.scorekeeper_source_emergency_quarantines WHERE event_id=$1 AND game_number=$2',[slot.eventId,slot.gameNumber])))return null;
  const link=one(await tx.query(`SELECT l.publication_receipt_id::text AS "receiptId",l.revision::text,l.source_game_id::text AS "sourceGameId",l.canonical_game_id AS "gameId",l.organization_id AS "organizationId",l.team_season_id AS "teamSeasonId",l.genesis_receipt_id::text AS "genesisReceiptId",l.last_operation_receipt_id::text AS "lastOperationReceiptId",l.operation_count AS "operationCount",l.journal_digest AS "journalDigest",l.payload_digest AS "payloadDigest",l.source_stamp AS "sourceStamp",l.our_score AS "ourScore",l.opponent_score AS "opponentScore" FROM public.scorekeeper_capture_publication_links l JOIN public.scorekeeper_publish_versions v ON v.event_id=l.event_id AND v.game_number=l.game_number AND v.external_game_id=l.capture_id AND v.revision=l.revision AND v.payload_digest=l.payload_digest JOIN public.scorekeeper_publish_receipts r ON r.receipt_id=l.publication_receipt_id AND r.event_id=l.event_id AND r.game_number=l.game_number AND r.external_game_id=l.capture_id AND r.committed_revision=l.revision AND r.payload_digest=l.payload_digest WHERE l.event_id=$1 AND l.game_number=$2 AND l.capture_id=$3`,param(slot)));
  if(!link||!Number.isSafeInteger(Number(link.revision))||Number(link.revision)<1)return null;link.revision=Number(link.revision);
  const j=await readFinalJournal(tx,slot,assigned);if(!j||!['gameId','organizationId','teamSeasonId','genesisReceiptId','operationCount','journalDigest'].every(k=>link[k]===j.head[k])||link.lastOperationReceiptId!==j.proof.lastOperationReceiptId||link.ourScore!==j.ourScore||link.opponentScore!==j.opponentScore)return null;
