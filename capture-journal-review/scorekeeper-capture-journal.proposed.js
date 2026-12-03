@@ -33,6 +33,7 @@ function commandOk(c){if(!exact(c,['kind','value']))return false;if(c.kind==='un
  if(e.type==='shot'||e.type==='free_throw'){const v=e.type==='free_throw'?1:e.subtype==='2pt'?2:e.subtype==='3pt'?3:0;return v>0&&id(e.details.playerId)&&['made','missed'].includes(e.result)&&e.points===(e.result==='made'?v:0);}
  return e.points===0&&e.result==='recorded'&&(e.type!=='game_status'||['final','unfinal'].includes(e.subtype));
 }
+export const validJournalCommand=commandOk;
 // Server-owned callbacks must independently authenticate exact binding, lock and
 // revalidate identity, map canonical IDs, and validate accepted command semantics.
 // The current publishing schema and endpoint remain unchanged.

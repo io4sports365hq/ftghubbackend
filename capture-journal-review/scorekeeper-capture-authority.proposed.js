@@ -19,7 +19,7 @@ const mappingOk=(m,b,now)=>m&&parameters(m).every((x,i)=>x===parameters(b)[i])&&
 const mapStamp=m=>stable({eventId:m.eventId,gameNumber:m.gameNumber,captureId:m.captureId,gameId:m.gameId,organizationId:m.organizationId,teamSeasonId:m.teamSeasonId,assignmentDigest:m.assignmentDigest,roster:m.roster,reviewReference:m.reviewReference,reviewedAt:new Date(m.reviewedAt).toISOString()});
 const subtypes={shot:['2pt','3pt'],free_throw:[null],rebound:['team','oreb','dreb'],ast:[null],stl:[null],blk:[null],turnover:['bad pass','lost ball','travel','offensive','Other','3-Second-Violation'],foul:['Shooting','Reach','Block','Charge-Offensive','Loose Ball','Technical','Bench Technical','Other'],lineup:['set'],substitution:[null],ejection:['player','coach'],timeout:['game'],clock:['set','start','pause','adjust'],period_change:['H1','H2','OT'],game_status:['final','unfinal'],opponent_score:['final','halftime']};
 
-function normalizeRosterCommand(command,roster){
+export function normalizeRosterCommand(command,roster){
  if(command?.kind==='undo')return command;
  const e=command?.value,d=e?.details;if(command?.kind!=='record'||!plain(d)||!Object.hasOwn(subtypes,e.type)||!subtypes[e.type].includes(e.subtype))return null;
  const needPlayer=['shot','free_throw','ast','stl','blk','turnover'].includes(e.type)||e.type==='rebound'&&e.subtype!=='team'||e.type==='foul'&&e.subtype!=='Bench Technical'||e.type==='ejection'&&e.subtype==='player';
