@@ -33,3 +33,4 @@ jobs:
           node-version: 24
       - run: npm install --prefix "$RUNNER_TEMP/io4-journal-fixture" --no-save --ignore-scripts --no-audit --no-fund pg@8.16.3
       - run: IO4_SOURCE_JOURNAL_FIXTURE=YES NODE_PATH="$RUNNER_TEMP/io4-journal-fixture/node_modules" node --test capture-journal-review/scorekeeper-capture-journal-db.test.mjs
+      - run: node --test capture-journal-review/action-fence-protocol.test.mjs

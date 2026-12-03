@@ -71,6 +71,21 @@ async function currentLink(tx,slot,config,assigned){
  const observed=await sourceObservation(tx,slot,j,config);if(!observed||observed.sourceGameId!==link.sourceGameId||observed.sourceStamp!==link.sourceStamp)return null;return {link,j};
 }
 
+// Only the source-fence acquirer may reuse the full independent observation
+// inside its already locked transaction; this cannot mint any receipt.
+export function createFenceHeadVerifier({enabled=false,expectedDatabase,expectedBranch,sourceProject}={}){
+ const config={expectedDatabase,expectedBranch,expectedRole:'scorekeeper_source_fence_acquirer',sourceProject};
+ if(enabled!==true||!configOk(config))throw Error('source fence verification unavailable');
+ return async(tx,s)=>{
+  if(!scopeOk(s)||!await targetOk(tx,config))return false;
+  const current=await currentLink(tx,s,config);if(!current)return false;
+  const {link}=current;
+  if(!['gameId','organizationId','teamSeasonId','revision','journalDigest'].every(k=>link[k]===s[k]))return false;
+  const r=one(await tx.query('SELECT h.head_receipt_id::text AS "headReceiptId" FROM public.scorekeeper_capture_head_receipts h WHERE h.publication_receipt_id=$1 AND NOT EXISTS(SELECT 1 FROM public.scorekeeper_capture_head_invalidations i WHERE i.head_receipt_id=h.head_receipt_id)',[link.receiptId]));
+  return r?.headReceiptId===s.headReceiptId;
+ };
+}
+
 // Trusted publish handler supplies the exact acknowledged capture proof and
 // independently verified assignment; this policy is never browser-created.
 export function createCapturePublicationPolicy({enabled=false,proof,assignment,expectedDatabase,expectedBranch,expectedRole,sourceProject}={}){

@@ -7,7 +7,9 @@ import {IncomingMessage} from 'node:http';
 import {Socket} from 'node:net';
 import {createCaptureJournal,JOURNAL_ROLE} from './scorekeeper-capture-journal.proposed.js';
 import {captureOwnerKey,assignmentScopeDigest,createScopedCaptureJournal} from './scorekeeper-capture-authority.proposed.js';
-import {createCapturePublicationPolicy,createCaptureHeadAuthority,createCaptureBoundPublishHandler,ATTESTOR_ROLE,ATTESTATION_READER_ROLE} from './scorekeeper-capture-publication.proposed.js';
+import {createCapturePublicationPolicy,createCaptureHeadAuthority,createFenceHeadVerifier,createCaptureBoundPublishHandler,ATTESTOR_ROLE,ATTESTATION_READER_ROLE} from './scorekeeper-capture-publication.proposed.js';
+import {createSourceActionFence,FENCE_ACQUIRER_ROLE,FENCE_RECONCILER_ROLE} from './source-action-fence.proposed.mjs';
+import {normalizeAction} from './action-fence-protocol.proposed.mjs';
 import {commitHubPublish} from '../lib/hub-atomic-publish.proposed.js';
 import {createTransactionalDelegation} from '../lib/hub-transactional-delegation.proposed.js';
 import {createScorekeeperRateLimiter} from '../lib/scorekeeper-rate-limiter.proposed.js';
@@ -19,7 +21,7 @@ const cmd=(op,head,kind,value)=>({operationId:op,expectedCount:head.index??head.
 test('real PostgreSQL journal accepts exact commands, durable retries, ordered correction, concurrency and atomic recovery',{timeout:60000},async()=>{
  assert.equal(process.env.IO4_SOURCE_JOURNAL_FIXTURE,'YES');const pg=createRequire(import.meta.url)('pg');
  const conf=user=>({host:'127.0.0.1',port:5432,database,user,password,ssl:false,max:4,connectionTimeoutMillis:5000,options:`-c neon.branch_id=${branch}`});
- const admin=new pg.Pool(conf('fixture_owner'));let writer,publisher,attestor,receiptReader;
+ const admin=new pg.Pool(conf('fixture_owner'));let writer,publisher,attestor,receiptReader,acquirer,reconciler;
  try{
   const target=(await admin.query("SELECT current_database() db,current_user AS role,current_setting('neon.branch_id',true) AS branch,(SELECT count(*)::int FROM pg_catalog.pg_tables WHERE schemaname='public') tables")).rows[0];assert.deepEqual(target,{db:database,role:'fixture_owner',branch,tables:0});
   await admin.query('CREATE TABLE public.ftg_events(id uuid PRIMARY KEY,slug text NOT NULL UNIQUE,lock_guard boolean NOT NULL DEFAULT true CHECK(lock_guard))');await admin.query('INSERT INTO public.ftg_events(id,slug) VALUES($1,$2)',[scope.eventId,'fictional-event']);
@@ -140,6 +142,37 @@ test('real PostgreSQL journal accepts exact commands, durable retries, ordered c
   const separation=(await admin.query(`SELECT has_table_privilege('${publisherRole}','public.scorekeeper_capture_head_receipts','INSERT') publisher_seal,has_table_privilege('${JOURNAL_ROLE}','public.scorekeeper_capture_publication_links','INSERT') writer_link,has_table_privilege('${ATTESTOR_ROLE}','public.ftg_games','INSERT,UPDATE,DELETE') attestor_publish,has_table_privilege('${ATTESTOR_ROLE}','public.scorekeeper_capture_journal_operations','INSERT,UPDATE,DELETE') attestor_capture`)).rows[0];assert.deepEqual(separation,{publisher_seal:false,writer_link:false,attestor_publish:false,attestor_capture:false});
   assert.deepEqual((await admin.query(`SELECT has_table_privilege('${ATTESTATION_READER_ROLE}','public.scorekeeper_capture_head_receipts','INSERT,UPDATE,DELETE') mint,has_table_privilege('${ATTESTATION_READER_ROLE}','public.scorekeeper_capture_head_invalidations','INSERT,UPDATE,DELETE') invalidate`)).rows[0],{mint:false,invalidate:false});
   const later=createScopedCaptureJournal({enabled:true,credential,identityClient:writer,connect:()=>writer.connect(),expectedDatabase:database,expectedBranch:branch,clock:()=>fixedNow+60000});
+  // Proposed source-side actual PostgreSQL guard; canonical read is a fictional
+  // outcome adapter here. Separate canonical PG durability remains a later gate.
+  const fc=await admin.connect();try{await fc.query("SELECT set_config('io4.approved_migration_database',$1,false),set_config('io4.approved_migration_branch',$2,false)",[database,branch]);await fc.query(await readFile(new URL('./source-action-fence.proposed.sql',import.meta.url),'utf8'));}finally{fc.release();}
+  await admin.query(`CREATE ROLE ${FENCE_ACQUIRER_ROLE} LOGIN NOINHERIT PASSWORD '${password}'; CREATE ROLE ${FENCE_RECONCILER_ROLE} LOGIN NOINHERIT PASSWORD '${password}';
+   GRANT USAGE ON SCHEMA public TO ${FENCE_ACQUIRER_ROLE},${FENCE_RECONCILER_ROLE};
+   GRANT SELECT,INSERT ON public.scorekeeper_source_action_permits TO ${FENCE_ACQUIRER_ROLE},${FENCE_RECONCILER_ROLE};
+   GRANT UPDATE(state,resolved_at) ON public.scorekeeper_source_action_permits TO ${FENCE_RECONCILER_ROLE};
+   GRANT SELECT ON public.scorekeeper_operator_assignments,public.ftg_events,public.ftg_games,public.ftg_game_players,public.scorekeeper_publish_versions,public.scorekeeper_publish_receipts,public.scorekeeper_capture_journal_heads,public.scorekeeper_capture_journal_operations,public.scorekeeper_capture_bindings,public.scorekeeper_capture_publication_links,public.scorekeeper_capture_head_receipts,public.scorekeeper_capture_head_invalidations TO ${FENCE_ACQUIRER_ROLE};
+   GRANT UPDATE(lock_guard) ON public.scorekeeper_capture_bindings TO ${FENCE_ACQUIRER_ROLE};`);
+  acquirer=new pg.Pool(conf(FENCE_ACQUIRER_ROLE));reconciler=new pg.Pool(conf(FENCE_RECONCILER_ROLE));
+  const fencedSource={...slot,headReceiptId:sealed.head.headReceiptId,revision:1,journalDigest:sealed.head.journalDigest};
+  const action=normalizeAction({actionId:'10000000-0000-4000-8000-000000000001',intentDigest:'b'.repeat(64),sources:[fencedSource]});
+  let actionState='prepared',canonicalAvailable=true;
+  const fenceConfig={enabled:true,acquireConnect:()=>acquirer.connect(),reconcileConnect:()=>reconciler.connect(),expectedDatabase:database,expectedBranch:branch,readCanonical:async()=>{if(!canonicalAvailable)throw Error('fictional canonical offline');return {action,state:actionState};},verifyCurrentHead:createFenceHeadVerifier({enabled:true,expectedDatabase:database,expectedBranch:branch,sourceProject})};
+  let fence=createSourceActionFence(fenceConfig);
+  assert.equal(await fence.acquire(action,fencedSource),true);assert.equal(await fence.acquire(action,fencedSource),true);
+  assert.equal(await fence.resolve(action,fencedSource),false);
+  assert.equal(await later.append(scopedReq(cmd('publication-unfinal',finalScoped,'record',event('publication-unfinal','game_status','unfinal',0)))),null);
+  await assert.rejects(publish({...payload,expectedRevision:1,idempotencyKey:'fixture-fenced-legacy-publish'}),/source action fenced/);
+  assert.equal((await publish(payload,policy(proof(finalScoped)))).action,'replay');
+  await assert.rejects(admin.query('UPDATE ftg_games SET home_score=home_score+1 WHERE event_id=$1 AND game_number=$2',[slot.eventId,slot.gameNumber]),/source action fenced/);
+  await assert.rejects(admin.query('UPDATE ftg_game_players SET pts=pts+1 WHERE game_id=(SELECT id FROM ftg_games WHERE event_id=$1 AND game_number=$2)',[slot.eventId,slot.gameNumber]),/source action fenced/);
+  await assert.rejects(admin.query('UPDATE scorekeeper_capture_bindings SET revoked_at=now() WHERE event_id=$1 AND game_number=$2',[slot.eventId,slot.gameNumber]),/source action fenced/);
+  await assert.rejects(admin.query("UPDATE scorekeeper_operator_assignments SET scope='{}' WHERE game_number=$1",[slot.gameNumber]),/source action fenced/);
+  await assert.rejects(admin.query("UPDATE ftg_events SET slug='changed' WHERE id=$1",[slot.eventId]),/source action fenced/);
+  assert.equal(await independent.verify(slot,sealed.head),true);
+  await assert.rejects(acquirer.query("UPDATE scorekeeper_source_action_permits SET state='aborted',resolved_at=clock_timestamp()"),/permission denied/);
+  await assert.rejects(reconciler.query("INSERT INTO scorekeeper_source_action_permits(action_id,event_id,game_number,action_body,state) VALUES('10000000-0000-4000-8000-000000000002',$1,$2,'{}','held')",[slot.eventId,slot.gameNumber]),/source permit role denied/);
+  canonicalAvailable=false;fence=createSourceActionFence(fenceConfig);await assert.rejects(fence.resolve(action,fencedSource),/offline/);assert.equal((await admin.query('SELECT state FROM scorekeeper_source_action_permits')).rows[0].state,'held');
+  canonicalAvailable=true;actionState='committed';assert.equal(await fence.resolve(action,fencedSource),true);assert.equal(await fence.resolve(action,fencedSource),true);assert.equal(await fence.acquire(action,fencedSource),false);assert.equal((await admin.query('SELECT state FROM scorekeeper_source_action_permits')).rows[0].state,'committed');
+  await assert.rejects(admin.query('DELETE FROM scorekeeper_source_action_permits'),/immutable/);
   const reopened=await later.append(scopedReq(cmd('publication-unfinal',finalScoped,'record',event('publication-unfinal','game_status','unfinal',0))));assert.equal(reopened?.index,9);assert.equal(await independent.verify(slot,sealed.head),false);assert.equal(await independent.seal(slot),null);assert.equal((await publish(payload,policy(proof(finalScoped)))).status,409);
   const correctedReceipt=await independent.issueInvalidation(slot,sealed.head.headReceiptId);assert.equal(correctedReceipt?.reason,'capture_corrected');assert.equal(correctedReceipt.revision,1);assert.deepEqual(await independent.issueInvalidation(slot,sealed.head.headReceiptId),correctedReceipt);assert.deepEqual(await independent.readInvalidation(slot,correctedReceipt.authorityReceiptId),correctedReceipt);assert.equal(await independent.readInvalidation({...slot,organizationId:'99'},correctedReceipt.authorityReceiptId),null);
   const refinal=await later.append(scopedReq(cmd('publication-refinal',reopened,'record',event('publication-refinal','game_status','final',0))));assert.equal(refinal?.index,10);const secondPublish={...payload,expectedRevision:1,idempotencyKey:'fixture-capture-second-publication'};assert.equal((await publish(secondPublish,policy(proof(refinal)))).revision,2);const secondSeal=await independent.seal(slot);assert.equal(secondSeal?.head.revision,2);assert.notEqual(secondSeal.head.headReceiptId,sealed.head.headReceiptId);assert.notEqual(secondSeal.head.sourceStamp,sealed.head.sourceStamp);assert.equal(await independent.verify(slot,sealed.head),false);
@@ -161,6 +194,6 @@ test('real PostgreSQL journal accepts exact commands, durable retries, ordered c
   await assert.rejects(admin.query('UPDATE scorekeeper_capture_bindings SET revoked_at=NULL WHERE game_number=$1',[local.gameNumber]),/immutable/);
   await admin.query('UPDATE scorekeeper_operator_sessions SET revoked_at=now() WHERE token_hash=$1',[hash]);assert.equal(await scoped.open(scopedReq(undefined,prior)),null);
   assert.equal((await admin.query('SELECT count(*)::int AS n FROM scorekeeper_capture_journal_operations')).rows[0].n,15);assert.equal((await admin.query('SELECT count(*)::int AS n FROM ftg_games')).rows[0].n,2);
- }finally{await receiptReader?.end();await attestor?.end();await publisher?.end();await writer?.end();await admin.end();}
+ }finally{await reconciler?.end();await acquirer?.end();await receiptReader?.end();await attestor?.end();await publisher?.end();await writer?.end();await admin.end();}
 });
 

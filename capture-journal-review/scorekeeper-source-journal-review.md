@@ -28,3 +28,11 @@ Scoped capture initialization is deliberately one-time: an existing genesis is n
 
 No production migration, credentials, source writes, actual data, provider setting, domain or deployment is authorized. Existing publishing remains unchanged.
 
+
+## Source action fence — proposed isolated persistence
+
+Owner approved isolated implementation on December 3. This **one additional relation**, nine mutation guards, and two proposed source roles are not part of any previously approved migration. The source acquirer verifies the exact independently attested current head in the same READ COMMITTED transaction and takes the existing event/game slot advisory lock before recording its durable permit. The reconciler cannot acquire; the acquirer cannot resolve. The trusted separately configured canonical outcome reader must return the exact immutable terminal action, not a caller's claimed outcome. An aborted action may leave a source tombstone for a slot never acquired; a committed action cannot resolve an absent permit. No timeout unlock.
+
+The new database guards deny mutation of journal heads/operations, aggregate publications, player rows, provenance revocation, source invalidation and relevant assignment/event identity changes while a permit is held. Existing idempotent publication replay can still read its original receipt. The fixture does not authorize these triggers on a real shared database: review existing mutation paths, cascades, isolation levels, permissions to TRUNCATE/DDL, trigger ownership, actual database types, and availability impacts. Mapping revocation is an evidence change held by the fence; immediate user/session revocation remains available. Specify and review emergency mapping-revocation handling before release.
+
+The fixture adds actual source PostgreSQL persistence/guards and runs the earlier two-file SQLite reference model. Canonical outcome in this source fixture is simulated; the actual separate canonical transaction, independent read-only outcome adapter, cross-database crash/recovery tests, and correction authorization remain pending. No route, role, migration or credential is configured on a shared target.
