@@ -37,7 +37,7 @@ export const validJournalCommand=commandOk;
 // Server-owned callbacks must independently authenticate exact binding, lock and
 // revalidate identity, map canonical IDs, and validate accepted command semantics.
 // The current publishing schema and endpoint remain unchanged.
-export function createCaptureJournal({enabled=false,connect,expectedDatabase,expectedBranch,authorize,revalidate,authorizeGenesis,normalizeCommand,validateHistory}={}){
+export function createCaptureJournal({enabled=false,connect,expectedDatabase,expectedBranch,authorize,revalidate,authorizeGenesis,normalizeCommand,validateHistory,allowExistingGenesis=true}={}){
  async function transaction(req,work){
   if(enabled!==true||typeof connect!=='function'||typeof authorize!=='function'||typeof revalidate!=='function'||typeof expectedDatabase!=='string'||typeof expectedBranch!=='string'||!expectedBranch.startsWith('br-'))return null;
   let db,begun=false;try{const verified=await authorize(req);if(!scopeOk(verified))return null;const s=Object.freeze(Object.fromEntries(keys.map(k=>[k,verified[k]])));db=await connect();await db.query('BEGIN');begun=true;
@@ -50,7 +50,7 @@ export function createCaptureJournal({enabled=false,connect,expectedDatabase,exp
   }catch{if(begun)await db.query('ROLLBACK').catch(()=>{});return null;}finally{db?.release();}
  }
  return Object.freeze({async open(req){return transaction(req,async(db,s,h,verified)=>{
-  if(h)return {genesisReceiptId:h.genesisReceiptId,count:h.count,digest:h.digest};
+  if(h)return allowExistingGenesis===true?{genesisReceiptId:h.genesisReceiptId,count:h.count,digest:h.digest}:null;
   if(typeof authorizeGenesis!=='function'||await authorizeGenesis(db,req,verified)!==true)return null;
   const genesisReceiptId=randomUUID(),digest=hash({format:'io4-accepted-capture-journal-v1',captureId:s.captureId,genesisReceiptId,gameId:s.gameId,organizationId:s.organizationId,teamSeasonId:s.teamSeasonId});
   await db.query('INSERT INTO public.scorekeeper_capture_journal_heads(event_id,game_number,capture_id,game_id,organization_id,team_season_id,genesis_receipt_id,journal_digest) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',[...params(s),s.gameId,s.organizationId,s.teamSeasonId,genesisReceiptId,digest]);return {genesisReceiptId,count:0,digest};

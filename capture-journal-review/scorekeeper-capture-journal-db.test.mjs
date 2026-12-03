@@ -85,7 +85,7 @@ test('real PostgreSQL journal accepts exact commands, durable retries, ordered c
   assert.equal(await scoped.open(scopedReq(undefined,local,{'x-ftg-operator-session':'invalid'})),null);
   assert.equal(await scoped.open(scopedReq(undefined,{...local,ownerKey:'wrong'})),null);
   assert.equal(await scoped.open(scopedReq(undefined,prior)),null);
-  const genesis=await scoped.open(scopedReq());assert.equal(genesis?.count,0);assert.deepEqual(await scoped.open(scopedReq()),genesis);
+  const genesis=await scoped.open(scopedReq());assert.equal(genesis?.count,0);assert.equal(await scoped.open(scopedReq()),null);assert.equal((await admin.query('SELECT operation_count FROM scorekeeper_capture_journal_heads WHERE event_id=$1 AND game_number=$2',[scope.eventId,local.gameNumber])).rows[0].operation_count,0);
   const badId={...event('bad-id'),details:{playerId:'999'}};assert.equal(await scoped.append(scopedReq(cmd('bad-id',genesis,'record',badId))),null);
   assert.equal(await scoped.append(scopedReq(cmd('private-subtype',genesis,'record',event('private-subtype','foul','Fictional Name',0)))),null);
   const shot=cmd('good',genesis,'record',event('actual-shot'));const accepted=await scoped.append(scopedReq(shot));assert.equal(accepted?.index,1);assert.deepEqual(await scoped.append(scopedReq(shot)),accepted);

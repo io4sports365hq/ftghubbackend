@@ -62,7 +62,9 @@ export function createScopedCaptureJournal({enabled=false,credential,identityCli
   }finally{rateClient.release();}
   return {...m,operatorId:b.operatorId,scope:b.scope,stamp:mapStamp(m)};
  };
- const journal=createCaptureJournal({enabled,connect,expectedDatabase,expectedBranch,authorize,
+ // A scoped browser's missing local queue is not proof that no actions occurred.
+ // Never recreate a capture from an existing genesis, even at server count 0.
+ const journal=createCaptureJournal({enabled,connect,expectedDatabase,expectedBranch,authorize,allowExistingGenesis:false,
   revalidate:async(tx,req,b)=>{
    if(await transactional(tx,req,b)!==true)return false;
    const a=one(await tx.query('SELECT scope FROM public.scorekeeper_operator_assignments WHERE operator_id=$1 AND event_slug=$2 AND game_number=$3 AND capture_id=$4 FOR SHARE',[b.operatorId,req.body.binding.eventSlug,b.gameNumber,b.captureId]));
