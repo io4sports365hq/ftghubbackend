@@ -1,0 +1,36 @@
+name: Source capture journal (isolated)
+on:
+  pull_request:
+    paths:
+      - 'capture-journal-review/**'
+      - '.github/workflows/source-capture-journal-review.yml'
+permissions:
+  contents: read
+jobs:
+  fictional-journal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: fixture_owner
+          POSTGRES_PASSWORD: fictional-ci-only-password
+          POSTGRES_DB: scorekeeper_journal_fixture
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U fixture_owner -d scorekeeper_journal_fixture"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
+      - run: npm install --prefix "$RUNNER_TEMP/io4-journal-fixture" --no-save --ignore-scripts --no-audit --no-fund pg@8.16.3
+      - run: IO4_SOURCE_JOURNAL_FIXTURE=YES NODE_PATH="$RUNNER_TEMP/io4-journal-fixture/node_modules" node --test capture-journal-review/scorekeeper-capture-journal-db.test.mjs
+      - run: node --test capture-journal-review/action-fence-protocol.test.mjs
