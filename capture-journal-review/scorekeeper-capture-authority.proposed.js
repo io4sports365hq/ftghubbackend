@@ -17,7 +17,7 @@ const bindingSQL=`SELECT event_id::text AS "eventId",game_number AS "gameNumber"
 const parameters=b=>[b.eventId,b.gameNumber,b.captureId];
 const mappingOk=(m,b,now)=>m&&parameters(m).every((x,i)=>x===parameters(b)[i])&&[m.gameId,m.organizationId,m.teamSeasonId].every(v=>typeof v==='string'&&ID.test(v))&&m.revokedAt===null&&typeof m.reviewReference==='string'&&m.reviewReference.trim()!==''&&Number.isFinite(new Date(m.reviewedAt).getTime())&&new Date(m.reviewedAt).getTime()<=now&&m.assignmentDigest===assignmentScopeDigest(b.scope)&&Array.isArray(m.roster)&&m.roster.length===b.scope.roster.length&&m.roster.length>0&&m.roster.length<=200&&new Set(m.roster).size===m.roster.length&&m.roster.every(v=>typeof v==='string'&&ID.test(v));
 const mapStamp=m=>stable({eventId:m.eventId,gameNumber:m.gameNumber,captureId:m.captureId,gameId:m.gameId,organizationId:m.organizationId,teamSeasonId:m.teamSeasonId,assignmentDigest:m.assignmentDigest,roster:m.roster,reviewReference:m.reviewReference,reviewedAt:new Date(m.reviewedAt).toISOString()});
-const subtypes={shot:['2pt','3pt'],free_throw:[null],rebound:['team','oreb','dreb'],ast:[null],stl:[null],blk:[null],turnover:['bad pass','lost ball','travel','offensive','Other','3-Second-Violation'],foul:['Shooting','Reach','Block','Charge-Offensive','Loose Ball','Technical','Bench Technical','Other'],lineup:['set'],substitution:[null],ejection:['player','coach'],timeout:['game'],clock:['set','start','pause','adjust'],period_change:['H1','H2','OT'],game_status:['final','unfinal']};
+const subtypes={shot:['2pt','3pt'],free_throw:[null],rebound:['team','oreb','dreb'],ast:[null],stl:[null],blk:[null],turnover:['bad pass','lost ball','travel','offensive','Other','3-Second-Violation'],foul:['Shooting','Reach','Block','Charge-Offensive','Loose Ball','Technical','Bench Technical','Other'],lineup:['set'],substitution:[null],ejection:['player','coach'],timeout:['game'],clock:['set','start','pause','adjust'],period_change:['H1','H2','OT'],game_status:['final','unfinal'],opponent_score:['final','halftime']};
 
 function normalizeRosterCommand(command,roster){
  if(command?.kind==='undo')return command;
@@ -30,6 +30,7 @@ function normalizeRosterCommand(command,roster){
  if(['lineup','substitution'].includes(e.type)&&!Array.isArray(d.onFloorPlayerIds))return null;
  if(e.type==='substitution'&&(!allowed(d.playerInId)||!allowed(d.playerOutId)||d.playerInId===d.playerOutId))return null;
  const keys=new Set(needPlayer?['playerId']:[]);
+ if(e.type==='opponent_score'){keys.add('aggregateScore');if(!Object.hasOwn(d,'aggregateScore')||d.aggregateScore!==null&&(!Number.isSafeInteger(d.aggregateScore)||d.aggregateScore<0||d.aggregateScore>9999))return null;}
  if(e.type==='shot'){keys.add('shotX');keys.add('shotY');if((d.shotX===undefined)!==(d.shotY===undefined))return null;}
  if(e.type==='free_throw'){keys.add('freeThrowNumber');keys.add('freeThrowTotal');if(!Number.isInteger(d.freeThrowNumber)||!Number.isInteger(d.freeThrowTotal)||d.freeThrowNumber>d.freeThrowTotal)return null;}
  if(e.type==='foul')keys.add('foulOutcome');
@@ -73,7 +74,14 @@ export function createScopedCaptureJournal({enabled=false,credential,identityCli
    // slot advisory lock is used by the reviewed publishing transaction.
    const r=one(await tx.query('SELECT EXISTS(SELECT 1 FROM public.ftg_games WHERE event_id=$1 AND game_number=$2) OR EXISTS(SELECT 1 FROM public.scorekeeper_publish_versions WHERE event_id=$1 AND game_number=$2) AS exists',[b.eventId,b.gameNumber]));return r?.exists===false;
   },
-  normalizeCommand:async(_tx,_req,b,command)=>normalizeRosterCommand(command,b.roster)
+  normalizeCommand:async(_tx,_req,b,command)=>normalizeRosterCommand(command,b.roster),
+  validateHistory:async(_tx,_req,_b,active)=>{
+   // Opponent scores are explicit aggregate observations, never plays. A
+   // default zero or cleared field cannot certify a final capture.
+   if(active.findLast(e=>e.type==='game_status')?.subtype!=='final')return true;
+   const score=active.findLast(e=>e.type==='opponent_score'&&e.subtype==='final')?.details.aggregateScore,half=active.findLast(e=>e.type==='opponent_score'&&e.subtype==='halftime')?.details.aggregateScore;
+   return Number.isSafeInteger(score)&&score>=0&&score<=9999&&(half==null||Number.isSafeInteger(half)&&half>=0&&half<=score);
+  }
  });
  const invoke=(action,req)=>{
   if(enabled!==true||req?.method!=='POST'||!plain(req.body)||Object.keys(req.body).length!==(action==='open'?1:2)||!plain(req.body.scope)||action==='append'&&!plain(req.body.command)||Buffer.byteLength(JSON.stringify(req.body))>16000)return null;

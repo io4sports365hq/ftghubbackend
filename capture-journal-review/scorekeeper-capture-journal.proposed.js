@@ -22,18 +22,21 @@ function detailsOk(d){return plain(d)&&Object.entries(d).every(([k,v])=>{
  if(['shotX','shotY'].includes(k))return typeof v==='number'&&Number.isFinite(v)&&v>=0&&v<=100;
  if(['freeThrowNumber','freeThrowTotal'].includes(k))return Number.isInteger(v)&&v>=1&&v<=3;
  if(k==='adjustSeconds')return Number.isInteger(v)&&Math.abs(v)<=3600;
+ if(k==='aggregateScore')return v===null||Number.isInteger(v)&&v>=0&&v<=9999;
  if(['fromPeriod','toPeriod'].includes(k))return ['H1','H2','OT'].includes(v);
  return k==='foulOutcome'&&(v===null||['1 shot','2 shots','3 shots','and-one'].includes(v));
 });}
 function commandOk(c){if(!exact(c,['kind','value']))return false;if(c.kind==='undo')return exact(c.value,['eventId'])&&token(c.value.eventId);const e=c.value;
- if(c.kind!=='record'||!exact(e,['eventId','type','subtype','period','clockSeconds','points','result','recordedAt','details'])||!token(e.eventId)||!['shot','free_throw','rebound','ast','stl','blk','turnover','foul','lineup','substitution','ejection','timeout','clock','period_change','game_status'].includes(e.type)||!(e.subtype===null||typeof e.subtype==='string'&&/^[A-Za-z0-9 _-]{1,64}$/.test(e.subtype))||!['H1','H2','OT'].includes(e.period)||!(e.clockSeconds===null||Number.isInteger(e.clockSeconds)&&e.clockSeconds>=0&&e.clockSeconds<=3600)||typeof e.recordedAt!=='string'||!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(e.recordedAt)||!Number.isFinite(Date.parse(e.recordedAt))||new Date(e.recordedAt).toISOString()!==e.recordedAt||!detailsOk(e.details))return false;
+ if(c.kind!=='record'||!exact(e,['eventId','type','subtype','period','clockSeconds','points','result','recordedAt','details'])||!token(e.eventId)||!['shot','free_throw','rebound','ast','stl','blk','turnover','foul','lineup','substitution','ejection','timeout','clock','period_change','game_status','opponent_score'].includes(e.type)||!(e.subtype===null||typeof e.subtype==='string'&&/^[A-Za-z0-9 _-]{1,64}$/.test(e.subtype))||!['H1','H2','OT'].includes(e.period)||!(e.clockSeconds===null||Number.isInteger(e.clockSeconds)&&e.clockSeconds>=0&&e.clockSeconds<=3600)||typeof e.recordedAt!=='string'||!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(e.recordedAt)||!Number.isFinite(Date.parse(e.recordedAt))||new Date(e.recordedAt).toISOString()!==e.recordedAt||!detailsOk(e.details))return false;
+ if(e.type==='opponent_score')return ['final','halftime'].includes(e.subtype)&&exact(e.details,['aggregateScore'])&&e.points===0&&e.result==='recorded';
+ if(Object.hasOwn(e.details,'aggregateScore'))return false;
  if(e.type==='shot'||e.type==='free_throw'){const v=e.type==='free_throw'?1:e.subtype==='2pt'?2:e.subtype==='3pt'?3:0;return v>0&&id(e.details.playerId)&&['made','missed'].includes(e.result)&&e.points===(e.result==='made'?v:0);}
  return e.points===0&&e.result==='recorded'&&(e.type!=='game_status'||['final','unfinal'].includes(e.subtype));
 }
 // Server-owned callbacks must independently authenticate exact binding, lock and
 // revalidate identity, map canonical IDs, and validate accepted command semantics.
 // The current publishing schema and endpoint remain unchanged.
-export function createCaptureJournal({enabled=false,connect,expectedDatabase,expectedBranch,authorize,revalidate,authorizeGenesis,normalizeCommand}={}){
+export function createCaptureJournal({enabled=false,connect,expectedDatabase,expectedBranch,authorize,revalidate,authorizeGenesis,normalizeCommand,validateHistory}={}){
  async function transaction(req,work){
   if(enabled!==true||typeof connect!=='function'||typeof authorize!=='function'||typeof revalidate!=='function'||typeof expectedDatabase!=='string'||typeof expectedBranch!=='string'||!expectedBranch.startsWith('br-'))return null;
   let db,begun=false;try{const verified=await authorize(req);if(!scopeOk(verified))return null;const s=Object.freeze(Object.fromEntries(keys.map(k=>[k,verified[k]])));db=await connect();await db.query('BEGIN');begun=true;
@@ -61,6 +64,7 @@ export function createCaptureJournal({enabled=false,connect,expectedDatabase,exp
   const {rows}=await db.query('SELECT kind,value FROM public.scorekeeper_capture_journal_operations WHERE event_id=$1 AND game_number=$2 AND capture_id=$3 ORDER BY operation_index',params(s));if(rows.length!==h.count)return null;
   const active=[],ids=new Set();for(const c of [...rows,command]){if(c.kind==='record'){const e=c.value,last=active.findLast(x=>x.type==='game_status');if(ids.has(e.eventId)||last?.subtype==='final'&&!(e.type==='game_status'&&e.subtype==='unfinal')||e.type==='game_status'&&e.subtype==='unfinal'&&last?.subtype!=='final')return null;ids.add(e.eventId);active.push(e);}else if(c.kind==='undo'&&active.at(-1)?.eventId===c.value.eventId)active.pop();else return null;}
   if(active.length>5000)return null;
+  if(validateHistory!==undefined&&(typeof validateHistory!=='function'||await validateHistory(db,req,verified,active)!==true))return null;
   const receipt=row(await db.query('INSERT INTO public.scorekeeper_capture_journal_operations(event_id,game_number,capture_id,operation_index,operation_id,previous_digest,operation_digest,kind,value) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING receipt_id::text AS "receiptId"',[...params(s),op.index,op.operationId,op.previousDigest,digest,op.kind,JSON.stringify(op.value)]));
   const head=row(await db.query('UPDATE public.scorekeeper_capture_journal_heads SET operation_count=$4,journal_digest=$5 WHERE event_id=$1 AND game_number=$2 AND capture_id=$3 AND operation_count=$6 RETURNING operation_count',[...params(s),op.index,digest,h.count]));if(!receipt||!head)return null;return {receiptId:receipt.receiptId,index:op.index,digest};
  });}});

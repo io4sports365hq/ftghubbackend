@@ -72,7 +72,7 @@ test('real PostgreSQL journal accepts exact commands, durable retries, ordered c
    await admin.query("INSERT INTO scorekeeper_capture_bindings(event_id,game_number,capture_id,canonical_game_id,organization_id,team_season_id,assignment_scope_digest,roster_player_ids,review_reference,reviewed_at) VALUES($1,$2,$3,$4,'81','82',$5,$6,'fixture-review',now()-interval '1 minute')",[scope.eventId,slot.gameNumber,slot.captureId,gameId,assignmentScopeDigest(assigned),JSON.stringify(['7','8'])]);
   }
   await admin.query('INSERT INTO ftg_games(event_id,game_number,external_game_id) VALUES($1,$2,$3)',[scope.eventId,prior.gameNumber,prior.captureId]);
-  const scoped=createScopedCaptureJournal({enabled:true,credential,identityClient:writer,connect:()=>writer.connect(),expectedDatabase:database,expectedBranch:branch,limits:{open:10,append:8}});
+  const fixedNow=Date.now();const scoped=createScopedCaptureJournal({enabled:true,credential,identityClient:writer,connect:()=>writer.connect(),expectedDatabase:database,expectedBranch:branch,limits:{open:10,append:14},clock:()=>fixedNow});
   const scopedReq=(command,slot=local,headers={})=>{const request=new IncomingMessage(new Socket());request.method='POST';request.headers={'x-ftg-publish-token':credential,'x-ftg-operator-session':session,...headers};assert.equal(Object.hasOwn(request,'headers'),false);request.body={scope:slot,...(command?{command}:{})};return request;};
   assert.equal(await scoped.open(scopedReq(undefined,local,{'x-ftg-publish-token':'invalid'})),null);
   assert.equal(await scoped.open(scopedReq(undefined,local,{'x-ftg-operator-session':'invalid'})),null);
@@ -83,20 +83,29 @@ test('real PostgreSQL journal accepts exact commands, durable retries, ordered c
   assert.equal(await scoped.append(scopedReq(cmd('private-subtype',genesis,'record',event('private-subtype','foul','Fictional Name',0)))),null);
   const shot=cmd('good',genesis,'record',event('actual-shot'));const accepted=await scoped.append(scopedReq(shot));assert.equal(accepted?.index,1);assert.deepEqual(await scoped.append(scopedReq(shot)),accepted);
   const lineup=cmd('lineup',accepted,'record',{...event('lineup','lineup','set',0),details:{onFloorPlayerIds:['7','8']}});const secondScoped=await scoped.append(scopedReq(lineup));assert.equal(secondScoped?.index,2);
-  for(let i=0;i<3;i++)assert.deepEqual(await scoped.append(scopedReq(lineup)),secondScoped);
-  assert.equal(await scoped.append(scopedReq(cmd('budget-denial',secondScoped,'record',event('budget-denial')))),null);
-  assert.equal((await admin.query("SELECT used FROM scorekeeper_capture_rate_windows WHERE operator_id=$1 AND operation='append'",[operator])).rows[0].used,8);
-  const actualHead=(await admin.query('SELECT game_id,organization_id,team_season_id,capture_id,operation_count FROM scorekeeper_capture_journal_heads WHERE event_id=$1 AND game_number=$2',[scope.eventId,local.gameNumber])).rows[0];assert.deepEqual(actualHead,{game_id:'92',organization_id:'81',team_season_id:'82',capture_id:local.captureId,operation_count:2});
+  const aggregate=(id,score)=>({...event(id,'opponent_score','final',0),details:{aggregateScore:score}});
+  assert.equal(await scoped.append(scopedReq(cmd('premature-final',secondScoped,'record',event('premature-final','game_status','final',0)))),null);
+  const observation=await scoped.append(scopedReq(cmd('aggregate',secondScoped,'record',aggregate('opponent-first',5))));assert.equal(observation?.index,3);
+  const gameFinal=await scoped.append(scopedReq(cmd('game-final',observation,'record',event('game-final','game_status','final',0))));assert.equal(gameFinal?.index,4);
+  assert.equal(await scoped.append(scopedReq(cmd('late-score',gameFinal,'record',aggregate('late-score',6)))),null);
+  const unfinal=await scoped.append(scopedReq(cmd('game-unfinal',gameFinal,'record',event('game-unfinal','game_status','unfinal',0))));assert.equal(unfinal?.index,5);
+  const cleared=await scoped.append(scopedReq(cmd('clear-score',unfinal,'record',aggregate('clear-score',null))));assert.equal(cleared?.index,6);
+  assert.equal(await scoped.append(scopedReq(cmd('missing-final',cleared,'record',event('missing-final','game_status','final',0)))),null);
+  const corrected=await scoped.append(scopedReq(cmd('correct-score',cleared,'record',aggregate('correct-score',4))));assert.equal(corrected?.index,7);
+  const finalScoped=await scoped.append(scopedReq(cmd('corrected-final',corrected,'record',event('corrected-final','game_status','final',0))));assert.equal(finalScoped?.index,8);
+  assert.equal(await scoped.append(scopedReq(cmd('budget-denial',finalScoped,'undo',{eventId:'corrected-final'}))),null);
+  assert.equal((await admin.query("SELECT used FROM scorekeeper_capture_rate_windows WHERE operator_id=$1 AND operation='append'",[operator])).rows[0].used,14);
+  const actualHead=(await admin.query('SELECT game_id,organization_id,team_season_id,capture_id,operation_count FROM scorekeeper_capture_journal_heads WHERE event_id=$1 AND game_number=$2',[scope.eventId,local.gameNumber])).rows[0];assert.deepEqual(actualHead,{game_id:'92',organization_id:'81',team_season_id:'82',capture_id:local.captureId,operation_count:8});
   // The capture writer can only lock, not replace or fabricate reviewed authority.
   await assert.rejects(writer.query("UPDATE scorekeeper_capture_bindings SET roster_player_ids='[\"999\"]' WHERE game_number='2'"),/permission denied/);
   await assert.rejects(admin.query("UPDATE scorekeeper_capture_bindings SET canonical_game_id='999' WHERE game_number='2'"),/immutable/);
   await assert.rejects(admin.query("DELETE FROM scorekeeper_capture_bindings WHERE game_number='2'"),/immutable/);
   await admin.query("UPDATE scorekeeper_operator_assignments SET scope=jsonb_set(scope,'{homeTeam}','\"Changed fictional home\"') WHERE game_number='2'");assert.equal(await scoped.open(scopedReq()),null);
   await admin.query('UPDATE scorekeeper_operator_assignments SET scope=$1 WHERE game_number=$2',[assigned,local.gameNumber]);
-  await admin.query('UPDATE scorekeeper_capture_bindings SET revoked_at=now() WHERE game_number=$1',[local.gameNumber]);assert.equal(await scoped.open(scopedReq()),null);assert.equal(await scoped.append(scopedReq(cmd('revoked',secondScoped,'record',event('revoked-shot')))),null);
+  await admin.query('UPDATE scorekeeper_capture_bindings SET revoked_at=now() WHERE game_number=$1',[local.gameNumber]);assert.equal(await scoped.open(scopedReq()),null);assert.equal(await scoped.append(scopedReq(cmd('revoked',finalScoped,'undo',{eventId:'corrected-final'}))),null);
   await assert.rejects(admin.query('UPDATE scorekeeper_capture_bindings SET revoked_at=NULL WHERE game_number=$1',[local.gameNumber]),/immutable/);
   await admin.query('UPDATE scorekeeper_operator_sessions SET revoked_at=now() WHERE token_hash=$1',[hash]);assert.equal(await scoped.open(scopedReq(undefined,prior)),null);
-  assert.equal((await admin.query('SELECT count(*)::int AS n FROM scorekeeper_capture_journal_operations')).rows[0].n,7);assert.equal((await admin.query('SELECT count(*)::int AS n FROM ftg_games')).rows[0].n,1);
+  assert.equal((await admin.query('SELECT count(*)::int AS n FROM scorekeeper_capture_journal_operations')).rows[0].n,13);assert.equal((await admin.query('SELECT count(*)::int AS n FROM ftg_games')).rows[0].n,1);
  }finally{await writer?.end();await admin.end();}
 });
 
