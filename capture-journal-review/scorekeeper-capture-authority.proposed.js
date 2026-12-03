@@ -44,7 +44,7 @@ export function normalizeRosterCommand(command,roster){
 
 // Both operations independently verify the service credential/access and exact
 // canonical mapping; same-transaction rechecks lock existing authority records.
-export function createScopedCaptureJournal({enabled=false,credential,identityClient,connect,expectedDatabase,expectedBranch,limits={open:20,append:180},windowMs=60000,clock=Date.now}={}){
+export function createScopedCaptureJournal({enabled=false,credential,identityClient,connect,expectedDatabase,expectedBranch,limits={open:20,append:180},windowMs=60000,clock=Date.now,correctionExecutor=false,authorizeOperation}={}){
  if(typeof identityClient?.query!=='function'||typeof connect!=='function'||typeof clock!=='function'||!['open','append'].every(k=>Number.isSafeInteger(limits[k])&&limits[k]>0&&limits[k]<=1000)||!Number.isSafeInteger(windowMs)||windowMs<1000||windowMs>3600000)throw Error('missing capture authority');
  const policy=Object.freeze({...limits});
  const resolveEvent=async slug=>one(await identityClient.query('SELECT id::text,slug FROM public.ftg_events WHERE slug=$1',[slug]));
@@ -56,7 +56,7 @@ export function createScopedCaptureJournal({enabled=false,credential,identityCli
   const m=one(await identityClient.query(bindingSQL,parameters(b)));const now=clock();if(!Number.isSafeInteger(now)||!mappingOk(m,b,now))return null;
   const start=Math.floor(now/windowMs)*windowMs,limit=policy[req.captureAction];
   const rateClient=await connect();try{
-   const target=one(await rateClient.query("SELECT current_database() db,current_user AS role,current_setting('neon.branch_id',true) AS branch"));if(target?.db!==expectedDatabase||target?.role!==JOURNAL_ROLE||target?.branch!==expectedBranch)return null;
+   const target=one(await rateClient.query("SELECT current_database() db,current_user AS role,current_setting('neon.branch_id',true) AS branch"));if(target?.db!==expectedDatabase||target?.role!==(correctionExecutor===true?'scorekeeper_correction_executor':JOURNAL_ROLE)||target?.branch!==expectedBranch)return null;
    const budget=await rateClient.query(`INSERT INTO public.scorekeeper_capture_rate_windows(operator_id,operation,window_start_ms,used) VALUES($1,$2,$3,1) ON CONFLICT(operator_id,operation) DO UPDATE SET window_start_ms=EXCLUDED.window_start_ms,used=CASE WHEN scorekeeper_capture_rate_windows.window_start_ms<EXCLUDED.window_start_ms THEN 1 ELSE scorekeeper_capture_rate_windows.used+1 END WHERE scorekeeper_capture_rate_windows.window_start_ms<EXCLUDED.window_start_ms OR (scorekeeper_capture_rate_windows.window_start_ms=EXCLUDED.window_start_ms AND scorekeeper_capture_rate_windows.used<$4) RETURNING used`,[b.operatorId,req.captureAction,start,limit]);
    if(budget.rows.length!==1)return null;
   }finally{rateClient.release();}
@@ -64,7 +64,7 @@ export function createScopedCaptureJournal({enabled=false,credential,identityCli
  };
  // A scoped browser's missing local queue is not proof that no actions occurred.
  // Never recreate a capture from an existing genesis, even at server count 0.
- const journal=createCaptureJournal({enabled,connect,expectedDatabase,expectedBranch,authorize,allowExistingGenesis:false,
+ const journal=createCaptureJournal({enabled,connect,expectedDatabase,expectedBranch,authorize,allowExistingGenesis:false,...(correctionExecutor===true?{expectedRole:'scorekeeper_correction_executor',authorizeOperation}:{}),
   revalidate:async(tx,req,b)=>{
    if(await transactional(tx,req,b)!==true)return false;
    const a=one(await tx.query('SELECT scope FROM public.scorekeeper_operator_assignments WHERE operator_id=$1 AND event_slug=$2 AND game_number=$3 AND capture_id=$4 FOR SHARE',[b.operatorId,req.body.binding.eventSlug,b.gameNumber,b.captureId]));
@@ -92,5 +92,5 @@ export function createScopedCaptureJournal({enabled=false,credential,identityCli
   // Pass the exact header object explicitly, never spread the network request.
   return journal[action]({method:req.method,headers:req.headers,captureAction:action,body:{...req.body,binding:{eventSlug,gameNumber,captureId}}});
  };
- return Object.freeze({open:req=>invoke('open',req),append:req=>invoke('append',req)});
+ return Object.freeze({open:req=>correctionExecutor===true?null:invoke('open',req),append:req=>invoke('append',req)});
 }

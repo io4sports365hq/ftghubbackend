@@ -37,11 +37,12 @@ export const validJournalCommand=commandOk;
 // Server-owned callbacks must independently authenticate exact binding, lock and
 // revalidate identity, map canonical IDs, and validate accepted command semantics.
 // The current publishing schema and endpoint remain unchanged.
-export function createCaptureJournal({enabled=false,connect,expectedDatabase,expectedBranch,authorize,revalidate,authorizeGenesis,normalizeCommand,validateHistory,allowExistingGenesis=true}={}){
+export function createCaptureJournal({enabled=false,connect,expectedDatabase,expectedBranch,authorize,revalidate,authorizeGenesis,normalizeCommand,validateHistory,allowExistingGenesis=true,expectedRole=JOURNAL_ROLE,authorizeOperation}={}){
  async function transaction(req,work){
+  if(![JOURNAL_ROLE,'scorekeeper_correction_executor'].includes(expectedRole)||expectedRole==='scorekeeper_correction_executor'&&typeof authorizeOperation!=='function')return null;
   if(enabled!==true||typeof connect!=='function'||typeof authorize!=='function'||typeof revalidate!=='function'||typeof expectedDatabase!=='string'||typeof expectedBranch!=='string'||!expectedBranch.startsWith('br-'))return null;
   let db,begun=false;try{const verified=await authorize(req);if(!scopeOk(verified))return null;const s=Object.freeze(Object.fromEntries(keys.map(k=>[k,verified[k]])));db=await connect();await db.query('BEGIN');begun=true;
-   await db.query("SET LOCAL statement_timeout='10s'");await db.query("SET LOCAL lock_timeout='5s'");const t=row(await db.query("SELECT current_database() AS db,current_user AS role,current_setting('neon.branch_id',true) AS branch"));if(t?.db!==expectedDatabase||t?.role!==JOURNAL_ROLE||t?.branch!==expectedBranch)throw Error('wrong journal target');
+   await db.query("SET LOCAL statement_timeout='10s'");await db.query("SET LOCAL lock_timeout='5s'");const t=row(await db.query("SELECT current_database() AS db,current_user AS role,current_setting('neon.branch_id',true) AS branch"));if(t?.db!==expectedDatabase||t?.role!==expectedRole||t?.branch!==expectedBranch)throw Error('wrong journal target');
    await db.query('SELECT pg_advisory_xact_lock(hashtext($1),hashtext($2))',[s.eventId,s.gameNumber]);
    // Match the reviewed publication lock order before locking authority rows.
    if(await revalidate(db,req,verified)!==true)throw Error('journal authority denied');
@@ -58,6 +59,7 @@ export function createCaptureJournal({enabled=false,connect,expectedDatabase,exp
   const input=req?.body?.command;if(!h||!exact(input,['operationId','expectedCount','previousDigest','kind','value'])||!token(input.operationId)||!Number.isSafeInteger(input.expectedCount)||input.expectedCount<0||input.expectedCount>=10000||typeof input.previousDigest!=='string'||!HEX.test(input.previousDigest)||typeof normalizeCommand!=='function')return null;
   const command=structuredClone(await normalizeCommand(db,req,verified,{kind:input.kind,value:input.value}));if(!commandOk(command)||Buffer.byteLength(stable(command))>12000)return null;
   const op={index:input.expectedCount+1,operationId:input.operationId,previousDigest:input.previousDigest,kind:command.kind,value:command.value},digest=hash(op);
+  if(authorizeOperation!==undefined&&(typeof authorizeOperation!=='function'||await authorizeOperation(db,req,verified,{...op,digest})!==true))return null;
   const old=row(await db.query(prior,[...params(s),op.operationId]));if(old)return old.digest===digest?{receiptId:old.receiptId,index:old.index,digest:old.digest}:null;
   if(h.count!==input.expectedCount||h.digest!==input.previousDigest)return null;
   // Validate accepted history before writing. Replay must not remove or reuse
