@@ -2,13 +2,16 @@
 import {createHash,randomUUID} from 'node:crypto';
 export const JOURNAL_ROLE='scorekeeper_capture_writer';
 const ID=/^[1-9][0-9]{0,15}$/,TOKEN=/^[A-Za-z0-9_-]{1,120}$/,UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/,HEX=/^[a-f0-9]{64}$/;
+// The existing approved publishing contract accepts saved local decimal IDs.
+// Keep the exact capture ID; do not trim, convert to Number, or alias it.
+const CAPTURE=/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/,GAME_NUMBER=/^[1-9][0-9]{0,9}$/;
 const plain=v=>v&&Object.getPrototypeOf(v)===Object.prototype;
 const exact=(v,keys)=>plain(v)&&Object.keys(v).length===keys.length&&keys.every(k=>Object.hasOwn(v,k));
 const stable=v=>{if(v===null||typeof v==='string'||typeof v==='boolean'||typeof v==='number'&&Number.isFinite(v))return JSON.stringify(v);if(Array.isArray(v))return '['+v.map(stable).join(',')+']';if(plain(v))return '{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+stable(v[k])).join(',')+'}';throw Error('invalid journal value');};
 const hash=v=>createHash('sha256').update(stable(v),'utf8').digest('hex');
 const token=v=>typeof v==='string'&&TOKEN.test(v),id=v=>typeof v==='string'&&ID.test(v);
 const keys=['eventId','gameNumber','captureId','gameId','organizationId','teamSeasonId'];
-const scopeOk=s=>plain(s)&&typeof s.eventId==='string'&&UUID.test(s.eventId)&&token(s.gameNumber)&&token(s.captureId)&&['gameId','organizationId','teamSeasonId'].every(k=>id(s[k]));
+const scopeOk=s=>plain(s)&&typeof s.eventId==='string'&&UUID.test(s.eventId)&&typeof s.gameNumber==='string'&&GAME_NUMBER.test(s.gameNumber)&&typeof s.captureId==='string'&&CAPTURE.test(s.captureId)&&['gameId','organizationId','teamSeasonId'].every(k=>id(s[k]));
 const params=s=>[s.eventId,s.gameNumber,s.captureId];
 const row=r=>r?.rows?.length===1?r.rows[0]:null;
 const HEAD=`SELECT event_id::text AS "eventId",game_number AS "gameNumber",capture_id AS "captureId",game_id AS "gameId",organization_id AS "organizationId",team_season_id AS "teamSeasonId",genesis_receipt_id::text AS "genesisReceiptId",operation_count AS count,journal_digest AS digest FROM public.scorekeeper_capture_journal_heads WHERE event_id=$1 AND game_number=$2 FOR UPDATE`;
@@ -35,8 +38,9 @@ export function createCaptureJournal({enabled=false,connect,expectedDatabase,exp
   if(enabled!==true||typeof connect!=='function'||typeof authorize!=='function'||typeof revalidate!=='function'||typeof expectedDatabase!=='string'||typeof expectedBranch!=='string'||!expectedBranch.startsWith('br-'))return null;
   let db,begun=false;try{const verified=await authorize(req);if(!scopeOk(verified))return null;const s=Object.freeze(Object.fromEntries(keys.map(k=>[k,verified[k]])));db=await connect();await db.query('BEGIN');begun=true;
    await db.query("SET LOCAL statement_timeout='10s'");await db.query("SET LOCAL lock_timeout='5s'");const t=row(await db.query("SELECT current_database() AS db,current_user AS role,current_setting('neon.branch_id',true) AS branch"));if(t?.db!==expectedDatabase||t?.role!==JOURNAL_ROLE||t?.branch!==expectedBranch)throw Error('wrong journal target');
-   if(await revalidate(db,req,verified)!==true)throw Error('journal authority denied');
    await db.query('SELECT pg_advisory_xact_lock(hashtext($1),hashtext($2))',[s.eventId,s.gameNumber]);
+   // Match the reviewed publication lock order before locking authority rows.
+   if(await revalidate(db,req,verified)!==true)throw Error('journal authority denied');
    const h=row(await db.query(HEAD,[s.eventId,s.gameNumber]));if(h&&!keys.every(k=>h[k]===s[k]))throw Error('inconsistent binding');
    const result=await work(db,s,h,verified);if(!result||await revalidate(db,req,verified)!==true)throw Error('journal denied');await db.query('COMMIT');begun=false;return result;
   }catch{if(begun)await db.query('ROLLBACK').catch(()=>{});return null;}finally{db?.release();}
@@ -61,3 +65,4 @@ export function createCaptureJournal({enabled=false,connect,expectedDatabase,exp
   const head=row(await db.query('UPDATE public.scorekeeper_capture_journal_heads SET operation_count=$4,journal_digest=$5 WHERE event_id=$1 AND game_number=$2 AND capture_id=$3 AND operation_count=$6 RETURNING operation_count',[...params(s),op.index,digest,h.count]));if(!receipt||!head)return null;return {receiptId:receipt.receiptId,index:op.index,digest};
  });}});
 }
+
