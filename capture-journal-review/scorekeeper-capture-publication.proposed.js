@@ -9,6 +9,7 @@ import {createServiceDelegation} from '../lib/hub-service-delegation.proposed.js
 import {createTransactionalDelegation} from '../lib/hub-transactional-delegation.proposed.js';
 import {commitHubPublish} from '../lib/hub-atomic-publish.proposed.js';
 export const ATTESTOR_ROLE='scorekeeper_capture_attestor';
+export const ATTESTATION_READER_ROLE='scorekeeper_capture_attestation_reader';
 const HEX=/^[a-f0-9]{64}$/,UUID=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/,ID=/^[1-9][0-9]{0,15}$/,TOKEN=/^[A-Za-z0-9_-]{1,120}$/;
 const plain=v=>v!==null&&typeof v==='object'&&Object.getPrototypeOf(v)===Object.prototype;
 const exact=(v,keys)=>plain(v)&&Object.keys(v).length===keys.length&&keys.every(k=>Object.hasOwn(v,k));
@@ -22,6 +23,8 @@ const proofOk=p=>exact(p,['operationCount','journalDigest','lastOperationReceipt
 const stats=()=>({pts:0,reb:0,ast:0,stl:0,blk:0,turnovers:0,fouls:0,ftm:0,ftx:0});
 const statKeys=Object.keys(stats());
 const sameStats=(a,b)=>statKeys.every(k=>a[k]===b[k]);
+const stampTime=v=>typeof v==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/.test(v)&&Number.isFinite(Date.parse(v));
+const stampFor=(g,c)=>stampTime(g.published_at)&&stampTime(g.updated_at)?createHash('sha256').update(JSON.stringify(['io4-scorekeeper-source-observation-v1',c.sourceProject,c.expectedBranch,g.sourceGameId,g.eventId,g.external_game_id,'home',g.published_at,g.updated_at,g.home_score,g.away_score]),'utf8').digest('hex'):null;
 const validScope=s=>validAssignmentScope(s)&&s.version==='scorekeeper-scope-v2-one-team';
 const targetOk=async(tx,c)=>{const t=one(await tx.query("SELECT current_database() db,current_user AS role,current_setting('neon.branch_id',true) AS branch"));return t?.db===c.expectedDatabase&&t?.role===c.expectedRole&&t?.branch===c.expectedBranch;};
 const configOk=c=>typeof c.expectedDatabase==='string'&&c.expectedDatabase.length>0&&typeof c.expectedBranch==='string'&&c.expectedBranch.startsWith('br-')&&typeof c.expectedRole==='string'&&c.expectedRole.length>0&&typeof c.sourceProject==='string'&&c.sourceProject.length>0;
@@ -59,7 +62,7 @@ async function sourceObservation(tx,slot,j,config){
  const g=one(await tx.query(`SELECT id::text AS "sourceGameId",event_id::text AS "eventId",external_game_id,status,home_team,away_team,home_score,away_score,home_fouls,away_fouls,to_char(published_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS published_at,to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at FROM public.ftg_games WHERE event_id=$1 AND game_number=$2 AND external_game_id=$3`,param(slot)));
  if(!g||!UUID.test(g.sourceGameId??'')||g.eventId!==slot.eventId||g.external_game_id!==slot.captureId||g.status!=='final'||g.home_team!==j.assigned.homeTeam||g.away_team!==j.assigned.awayTeam||g.home_score!==j.ourScore||g.away_score!==j.opponentScore||g.home_fouls!==j.homeFouls||g.away_fouls!==null||![g.published_at,g.updated_at].every(v=>typeof v==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/.test(v)&&Number.isFinite(Date.parse(v))))return null;
  const {rows}=await tx.query(`SELECT side,player_number,player_name,pts,reb,ast,stl,blk,turnovers,fouls,ftm,ftx FROM public.ftg_game_players WHERE game_id=$1 LIMIT 201`,[g.sourceGameId]);if(!playersMatch(j.players,rows))return null;
- const stamp=createHash('sha256').update(JSON.stringify(['io4-scorekeeper-source-observation-v1',config.sourceProject,config.expectedBranch,g.sourceGameId,g.eventId,g.external_game_id,'home',g.published_at,g.updated_at,g.home_score,g.away_score]),'utf8').digest('hex');return {sourceGameId:g.sourceGameId,sourceStamp:stamp};
+ return {sourceGameId:g.sourceGameId,sourceStamp:stampFor(g,config)};
 }
 async function currentLink(tx,slot,config,assigned){
  const link=one(await tx.query(`SELECT l.publication_receipt_id::text AS "receiptId",l.revision::text,l.source_game_id::text AS "sourceGameId",l.canonical_game_id AS "gameId",l.organization_id AS "organizationId",l.team_season_id AS "teamSeasonId",l.genesis_receipt_id::text AS "genesisReceiptId",l.last_operation_receipt_id::text AS "lastOperationReceiptId",l.operation_count AS "operationCount",l.journal_digest AS "journalDigest",l.payload_digest AS "payloadDigest",l.source_stamp AS "sourceStamp",l.our_score AS "ourScore",l.opponent_score AS "opponentScore" FROM public.scorekeeper_capture_publication_links l JOIN public.scorekeeper_publish_versions v ON v.event_id=l.event_id AND v.game_number=l.game_number AND v.external_game_id=l.capture_id AND v.revision=l.revision AND v.payload_digest=l.payload_digest JOIN public.scorekeeper_publish_receipts r ON r.receipt_id=l.publication_receipt_id AND r.event_id=l.event_id AND r.game_number=l.game_number AND r.external_game_id=l.capture_id AND r.committed_revision=l.revision AND r.payload_digest=l.payload_digest WHERE l.event_id=$1 AND l.game_number=$2 AND l.capture_id=$3`,param(slot)));
@@ -78,10 +81,51 @@ export function createCapturePublicationPolicy({enabled=false,proof,assignment,e
 
 // Separate source attestor; the publisher/capture writer cannot mint this row.
 // Readers re-observe the current link, publication and accepted final head.
-export function createCaptureHeadAuthority({enabled=false,connect,expectedDatabase,expectedBranch,sourceProject}={}){
- const config={expectedDatabase,expectedBranch,expectedRole:ATTESTOR_ROLE,sourceProject};
- async function run(scope,seal){if(enabled!==true||!configOk(config)||typeof connect!=='function'||!scopeOk(scope))return null;let tx;try{tx=await connect();await tx.query('BEGIN');await tx.query("SET LOCAL statement_timeout='10s'");await tx.query("SET LOCAL lock_timeout='5s'");if(!await targetOk(tx,config))throw Error('wrong attestor');await tx.query('SELECT pg_advisory_xact_lock(hashtext($1),hashtext($2))',[scope.eventId,scope.gameNumber]);const current=await currentLink(tx,scope,config);if(!current)throw Error('stale publication or capture');const {link,j}=current;if(seal)await tx.query('INSERT INTO public.scorekeeper_capture_head_receipts(publication_receipt_id) VALUES($1) ON CONFLICT(publication_receipt_id) DO NOTHING',[link.receiptId]);const r=one(await tx.query('SELECT head_receipt_id::text AS "headReceiptId" FROM public.scorekeeper_capture_head_receipts WHERE publication_receipt_id=$1',[link.receiptId]));if(!r||!UUID.test(r.headReceiptId??''))throw Error('independent receipt absent');const head={gameId:link.gameId,organizationId:link.organizationId,teamSeasonId:link.teamSeasonId,captureId:scope.captureId,genesisReceiptId:link.genesisReceiptId,headReceiptId:r.headReceiptId,revision:link.revision,sourceStamp:link.sourceStamp,operationCount:link.operationCount,journalDigest:link.journalDigest,ourScore:link.ourScore,opponentScore:link.opponentScore,state:'finalized'};await tx.query('COMMIT');return {head,operations:j.operations};}catch{await tx?.query('ROLLBACK').catch(()=>{});return null;}finally{tx?.release();}}
- return Object.freeze({seal:scope=>run(scope,true),read:scope=>run(scope,false),async verify(scope,head){const current=await run(scope,false);return !!current&&stable(current.head)===stable(head);}});
+export function createCaptureHeadAuthority({enabled=false,connect,readerConnect,expectedDatabase,expectedBranch,sourceProject}={}){
+ const common={expectedDatabase,expectedBranch,sourceProject};
+ async function transaction(scope,write,work){
+  const config={...common,expectedRole:write?ATTESTOR_ROLE:ATTESTATION_READER_ROLE},open=write?connect:readerConnect;
+  if(enabled!==true||!configOk(config)||typeof open!=='function'||!scopeOk(scope))return null;
+  let tx;try{tx=await open();await tx.query('BEGIN');await tx.query("SET LOCAL statement_timeout='10s'");await tx.query("SET LOCAL lock_timeout='5s'");if(!await targetOk(tx,config))throw Error('wrong authority role');await tx.query('SELECT pg_advisory_xact_lock(hashtext($1),hashtext($2))',[scope.eventId,scope.gameNumber]);const result=await work(tx,config);if(!result)throw Error('source authority unavailable');await tx.query('COMMIT');return result;}catch{await tx?.query('ROLLBACK').catch(()=>{});return null;}finally{tx?.release();}
+ }
+ const readHead=(scope,seal)=>transaction(scope,seal,async(tx,config)=>{
+  const current=await currentLink(tx,scope,config);if(!current)return null;const {link,j}=current;
+  if(seal)await tx.query('INSERT INTO public.scorekeeper_capture_head_receipts(publication_receipt_id) VALUES($1) ON CONFLICT(publication_receipt_id) DO NOTHING',[link.receiptId]);
+  const r=one(await tx.query('SELECT h.head_receipt_id::text AS "headReceiptId" FROM public.scorekeeper_capture_head_receipts h WHERE h.publication_receipt_id=$1 AND NOT EXISTS(SELECT 1 FROM public.scorekeeper_capture_head_invalidations i WHERE i.head_receipt_id=h.head_receipt_id)',[link.receiptId]));if(!r||!UUID.test(r.headReceiptId??''))return null;
+  return {head:{gameId:link.gameId,organizationId:link.organizationId,teamSeasonId:link.teamSeasonId,captureId:scope.captureId,genesisReceiptId:link.genesisReceiptId,headReceiptId:r.headReceiptId,revision:link.revision,sourceStamp:link.sourceStamp,operationCount:link.operationCount,journalDigest:link.journalDigest,ourScore:link.ourScore,opponentScore:link.opponentScore,state:'finalized'},operations:j.operations};
+ });
+ const priorSQL=`SELECT h.head_receipt_id::text AS "headReceiptId",l.revision::text,l.source_game_id::text AS "sourceGameId",l.canonical_game_id AS "gameId",l.organization_id AS "organizationId",l.team_season_id AS "teamSeasonId",l.operation_count AS "operationCount",l.journal_digest AS "journalDigest",l.payload_digest AS "payloadDigest",l.source_stamp AS "sourceStamp" FROM public.scorekeeper_capture_head_receipts h JOIN public.scorekeeper_capture_publication_links l ON l.publication_receipt_id=h.publication_receipt_id WHERE l.event_id=$1 AND l.game_number=$2 AND l.capture_id=$3 AND h.head_receipt_id=$4`;
+ const scoped=(r,s)=>r&&['gameId','organizationId','teamSeasonId'].every(k=>r[k]===s[k])&&Number.isSafeInteger(Number(r.revision))&&Number(r.revision)>0;
+ const invalidationEnvelope=(s,head,i)=>({gameId:s.gameId,organizationId:s.organizationId,teamSeasonId:s.teamSeasonId,revision:Number(head.revision),headReceiptId:head.headReceiptId,authorityReceiptId:i.authorityReceiptId,reason:i.reason});
+ const existingInvalidation=async(tx,head)=>one(await tx.query('SELECT authority_receipt_id::text AS "authorityReceiptId",reason FROM public.scorekeeper_capture_head_invalidations WHERE head_receipt_id=$1',[head.headReceiptId]));
+ async function observeChange(tx,scope,old,config){
+  const m=one(await tx.query('SELECT canonical_game_id AS "gameId",organization_id AS "organizationId",team_season_id AS "teamSeasonId",revoked_at FROM public.scorekeeper_capture_bindings WHERE event_id=$1 AND game_number=$2 AND capture_id=$3 FOR SHARE',param(scope)));
+  if(!m||!['gameId','organizationId','teamSeasonId'].every(k=>m[k]===scope[k]))return null;
+  if(m.revoked_at!==null&&Number.isFinite(new Date(m.revoked_at).getTime()))return {reason:'provenance_revoked',observation:{revokedAt:new Date(m.revoked_at).toISOString()}};
+  const j=one(await tx.query('SELECT game_id AS "gameId",organization_id AS "organizationId",team_season_id AS "teamSeasonId",operation_count AS count,journal_digest AS digest FROM public.scorekeeper_capture_journal_heads WHERE event_id=$1 AND game_number=$2 AND capture_id=$3',param(scope)));
+  if(!j||!['gameId','organizationId','teamSeasonId'].every(k=>j[k]===scope[k])||!Number.isSafeInteger(j.count)||!HEX.test(j.digest??'')||j.count<old.operationCount)return null;
+  if(j.count>old.operationCount&&j.digest!==old.journalDigest)return {reason:'capture_corrected',observation:{operationCount:j.count,journalDigest:j.digest}};
+  const v=one(await tx.query('SELECT revision::text,payload_digest FROM public.scorekeeper_publish_versions WHERE event_id=$1 AND game_number=$2 AND external_game_id=$3',param(scope)));const revision=Number(v?.revision);
+  if(!v||!Number.isSafeInteger(revision)||revision<Number(old.revision))return null;
+  if(revision>Number(old.revision)||v.payload_digest!==old.payloadDigest)return {reason:'source_changed',observation:{revision,payloadDigest:v.payload_digest}};
+  const g=one(await tx.query(`SELECT id::text AS "sourceGameId",event_id::text AS "eventId",external_game_id,status,home_score,away_score,to_char(published_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS published_at,to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at FROM public.ftg_games WHERE event_id=$1 AND game_number=$2 AND external_game_id=$3`,param(scope)));
+  if(!g||g.sourceGameId!==old.sourceGameId||g.eventId!==scope.eventId||g.external_game_id!==scope.captureId)return null;
+  if(g.status==='live'||g.status==='scheduled')return {reason:'game_unfinalized',observation:{status:g.status}};
+  const stamp=stampFor(g,config);return g.status==='final'&&stamp&&stamp!==old.sourceStamp?{reason:'source_changed',observation:{sourceStamp:stamp}}:null;
+ }
+ return Object.freeze({
+  seal:scope=>readHead(scope,true),read:scope=>readHead(scope,false),async verify(scope,head){const current=await readHead(scope,false);return !!current&&stable(current.head)===stable(head);},
+  // Only a positively observed change becomes an irreversible receipt. Missing
+  // connectivity/unknown rows deny current reads but do not fabricate revocation.
+  issueInvalidation:(scope,headReceiptId)=>typeof headReceiptId==='string'&&UUID.test(headReceiptId)?transaction(scope,true,async(tx,config)=>{
+   const old=one(await tx.query(priorSQL,[...param(scope),headReceiptId]));if(!scoped(old,scope))return null;const prior=await existingInvalidation(tx,old);if(prior)return invalidationEnvelope(scope,old,prior);
+   const change=await observeChange(tx,scope,old,config);if(!change)return null;
+   const created=one(await tx.query('INSERT INTO public.scorekeeper_capture_head_invalidations(head_receipt_id,reason,observation) VALUES($1,$2,$3::jsonb) RETURNING authority_receipt_id::text AS "authorityReceiptId",reason',[headReceiptId,change.reason,JSON.stringify(change.observation)]));return created?invalidationEnvelope(scope,old,created):null;
+  }):null,
+  readInvalidation:(scope,authorityReceiptId)=>typeof authorityReceiptId==='string'&&UUID.test(authorityReceiptId)?transaction(scope,false,async tx=>{
+   const i=one(await tx.query('SELECT head_receipt_id::text AS "headReceiptId",authority_receipt_id::text AS "authorityReceiptId",reason FROM public.scorekeeper_capture_head_invalidations WHERE authority_receipt_id=$1',[authorityReceiptId]));if(!i)return null;const old=one(await tx.query(priorSQL,[...param(scope),i.headReceiptId]));return scoped(old,scope)?invalidationEnvelope(scope,old,i):null;
+  }):null
+ });
 }
 
 // Separate unregistered service operation. The original publication API does

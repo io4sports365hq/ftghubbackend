@@ -22,6 +22,13 @@ CREATE TABLE public.scorekeeper_capture_head_receipts(
  publication_receipt_id uuid PRIMARY KEY REFERENCES public.scorekeeper_capture_publication_links(publication_receipt_id),
  head_receipt_id uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),attested_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE TABLE public.scorekeeper_capture_head_invalidations(
+ head_receipt_id uuid PRIMARY KEY REFERENCES public.scorekeeper_capture_head_receipts(head_receipt_id),
+ authority_receipt_id uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),
+ reason text NOT NULL CHECK(reason IN ('source_changed','capture_corrected','game_unfinalized','provenance_revoked')),
+ observation jsonb NOT NULL CHECK(jsonb_typeof(observation)='object' AND pg_column_size(observation)<=2000),
+ invalidated_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
 -- Even the restricted publisher cannot retroactively attach a journal to a
 -- prior publication. All three source rows must be newly written in the same
 -- transaction as the link, with the exact receipt/revision/payload binding.
@@ -35,7 +42,8 @@ CREATE TRIGGER scorekeeper_capture_link_same_transaction BEFORE INSERT ON public
 CREATE FUNCTION public.scorekeeper_capture_publication_immutable() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'capture publication evidence is immutable'; END $$;
 CREATE TRIGGER scorekeeper_capture_links_immutable BEFORE UPDATE OR DELETE ON public.scorekeeper_capture_publication_links FOR EACH ROW EXECUTE FUNCTION public.scorekeeper_capture_publication_immutable();
 CREATE TRIGGER scorekeeper_capture_receipts_immutable BEFORE UPDATE OR DELETE ON public.scorekeeper_capture_head_receipts FOR EACH ROW EXECUTE FUNCTION public.scorekeeper_capture_publication_immutable();
-REVOKE ALL ON public.scorekeeper_capture_publication_links,public.scorekeeper_capture_head_receipts FROM PUBLIC;
+CREATE TRIGGER scorekeeper_capture_invalidations_immutable BEFORE UPDATE OR DELETE ON public.scorekeeper_capture_head_invalidations FOR EACH ROW EXECUTE FUNCTION public.scorekeeper_capture_publication_immutable();
+REVOKE ALL ON public.scorekeeper_capture_publication_links,public.scorekeeper_capture_head_receipts,public.scorekeeper_capture_head_invalidations FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.scorekeeper_capture_publication_immutable() FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.scorekeeper_capture_link_same_transaction() FROM PUBLIC;
 COMMIT;

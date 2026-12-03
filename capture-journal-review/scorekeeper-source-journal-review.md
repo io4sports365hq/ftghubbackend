@@ -20,5 +20,9 @@ The two additional relations and optional #3 transaction hook are incremental so
 
 An explicit unregistered source service handler now authorizes the exact bound publish scope with the existing #3 credential/session/assignment and publish budget, checks the payload digest and acknowledged head proof, rechecks the assignment digest under transaction lock, and returns only the exact receipt/revision/proof/payload digest/idempotency key after the atomic commit. Legacy publication endpoints remain untouched.
 
+### Independent invalidation and read-only consumer role
+
+Source sealing/invalidation uses an independent attestor writer; Coach's ongoing verification uses a distinct attestation-reader login with no INSERT/UPDATE/DELETE on either receipt relation (the only lock privilege is the existing constant mapping guard). A third proposed publication-evidence relation retains immutable per-head invalidation receipts. Positive observations alone can issue one: a newer accepted operation head, changed exact source revision/payload/stamp, explicit unfinalized source state, or irrevocably revoked canonical mapping. Missing rows/target errors/connectivity failures deny current verification but cannot fabricate a permanent invalidation receipt. Each exact historical receipt and canonical scope/revision is verifiable, and replay returns its original identifier. Actual source reader/attestor provisioning and cross-database coordination require independent review and separate authorization.
+
 No production migration, credentials, source writes, actual data, provider setting, domain or deployment is authorized. Existing publishing remains unchanged.
 
