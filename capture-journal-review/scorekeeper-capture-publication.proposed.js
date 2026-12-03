@@ -2,8 +2,12 @@
 // registered. Existing publication callers do not receive this optional policy.
 import {createHash} from 'node:crypto';
 import {validJournalCommand} from './scorekeeper-capture-journal.proposed.js';
-import {assignmentScopeDigest,normalizeRosterCommand} from './scorekeeper-capture-authority.proposed.js';
+import {assignmentScopeDigest,normalizeRosterCommand,captureOwnerKey} from './scorekeeper-capture-authority.proposed.js';
 import {evaluateScopedPayload,validAssignmentScope} from '../lib/scorekeeper-assignment-scope.proposed.js';
+import {createServiceAuthorization} from '../lib/hub-service-publish-handler.proposed.js';
+import {createServiceDelegation} from '../lib/hub-service-delegation.proposed.js';
+import {createTransactionalDelegation} from '../lib/hub-transactional-delegation.proposed.js';
+import {commitHubPublish} from '../lib/hub-atomic-publish.proposed.js';
 export const ATTESTOR_ROLE='scorekeeper_capture_attestor';
 const HEX=/^[a-f0-9]{64}$/,UUID=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/,ID=/^[1-9][0-9]{0,15}$/,TOKEN=/^[A-Za-z0-9_-]{1,120}$/;
 const plain=v=>v!==null&&typeof v==='object'&&Object.getPrototypeOf(v)===Object.prototype;
@@ -78,4 +82,26 @@ export function createCaptureHeadAuthority({enabled=false,connect,expectedDataba
  const config={expectedDatabase,expectedBranch,expectedRole:ATTESTOR_ROLE,sourceProject};
  async function run(scope,seal){if(enabled!==true||!configOk(config)||typeof connect!=='function'||!scopeOk(scope))return null;let tx;try{tx=await connect();await tx.query('BEGIN');await tx.query("SET LOCAL statement_timeout='10s'");await tx.query("SET LOCAL lock_timeout='5s'");if(!await targetOk(tx,config))throw Error('wrong attestor');await tx.query('SELECT pg_advisory_xact_lock(hashtext($1),hashtext($2))',[scope.eventId,scope.gameNumber]);const current=await currentLink(tx,scope,config);if(!current)throw Error('stale publication or capture');const {link,j}=current;if(seal)await tx.query('INSERT INTO public.scorekeeper_capture_head_receipts(publication_receipt_id) VALUES($1) ON CONFLICT(publication_receipt_id) DO NOTHING',[link.receiptId]);const r=one(await tx.query('SELECT head_receipt_id::text AS "headReceiptId" FROM public.scorekeeper_capture_head_receipts WHERE publication_receipt_id=$1',[link.receiptId]));if(!r||!UUID.test(r.headReceiptId??''))throw Error('independent receipt absent');const head={gameId:link.gameId,organizationId:link.organizationId,teamSeasonId:link.teamSeasonId,captureId:scope.captureId,genesisReceiptId:link.genesisReceiptId,headReceiptId:r.headReceiptId,revision:link.revision,sourceStamp:link.sourceStamp,operationCount:link.operationCount,journalDigest:link.journalDigest,ourScore:link.ourScore,opponentScore:link.opponentScore,state:'finalized'};await tx.query('COMMIT');return {head,operations:j.operations};}catch{await tx?.query('ROLLBACK').catch(()=>{});return null;}finally{tx?.release();}}
  return Object.freeze({seal:scope=>run(scope,true),read:scope=>run(scope,false),async verify(scope,head){const current=await run(scope,false);return !!current&&stable(current.head)===stable(head);}});
+}
+
+// Separate unregistered service operation. The original publication API does
+// not accept or enable capture proof; only this explicit composition does.
+export function createCaptureBoundPublishHandler({enabled=false,credential,identityClient,connect,rateLimiter,expectedDatabase,expectedBranch,expectedRole,sourceProject,clock=Date.now}={}){
+ if(typeof identityClient?.query!=='function'||typeof connect!=='function'||typeof rateLimiter!=='function'||typeof clock!=='function')throw Error('missing publish authority');
+ const resolveEvent=async slug=>one(await identityClient.query('SELECT id::text,slug FROM public.ftg_events WHERE slug=$1',[slug]));
+ const authorize=createServiceAuthorization({credential,resolveDelegation:createServiceDelegation({client:identityClient,resolveEvent,clock,requireScope:true})}),transactional=createTransactionalDelegation({clock,requireScope:true});
+ const denied=status=>({status,body:{ok:false}});
+ return async function(req){let tx;try{
+  if(enabled!==true)return denied(503);if(req?.method!=='POST')return denied(405);const p=req.body,s=p?.scope;
+  if(!exact(p,['scope','proof','expectedRevision','idempotencyKey','payloadDigest','game','players'])||!exact(s,['ownerKey','eventSlug','gameNumber','captureId'])||typeof s.ownerKey!=='string'||!HEX.test(s.ownerKey)||typeof s.eventSlug!=='string'||!/^[a-z0-9][a-z0-9-]{0,79}$/.test(s.eventSlug)||typeof s.gameNumber!=='string'||!/^[1-9][0-9]{0,9}$/.test(s.gameNumber)||typeof s.captureId!=='string'||!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(s.captureId)||!proofOk(p.proof)||!Number.isSafeInteger(p.expectedRevision)||p.expectedRevision<0||typeof p.idempotencyKey!=='string'||!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(p.idempotencyKey)||typeof p.payloadDigest!=='string'||!HEX.test(p.payloadDigest)||!plain(p.game)||!Array.isArray(p.players)||p.players.length>200||Buffer.byteLength(JSON.stringify(p))>131072||p.payloadDigest!==hash({game:p.game,players:p.players}))return denied(400);
+  const delegated={method:'POST',headers:req.headers,body:{binding:{eventSlug:s.eventSlug,gameNumber:s.gameNumber,captureId:s.captureId},game:p.game,players:p.players}};
+  const b=await authorize(delegated);if(!b||s.ownerKey!==captureOwnerKey(b.operatorId)||!validScope(b.scope))return denied(403);const budget=await rateLimiter(b.operatorId,'hub_publish');if(budget?.allowed!==true)return denied(429);
+  const status=evaluateScopedPayload(b.scope,p.game,p.players);if(status!==200)return denied(status);
+  const capturePolicy=createCapturePublicationPolicy({enabled:true,proof:p.proof,assignment:b.scope,expectedDatabase,expectedBranch,expectedRole,sourceProject});tx=await connect();
+  const result=await commitHubPublish(tx,{eventId:b.eventId,gameNumber:b.gameNumber,captureId:b.captureId,expectedRevision:p.expectedRevision,idempotencyKey:p.idempotencyKey,game:p.game,players:p.players},{capturePolicy,revalidate:async client=>{
+   if(!await targetOk(client,{expectedDatabase,expectedBranch,expectedRole})||await transactional(client,delegated,b)!==true)return false;
+   const a=one(await client.query('SELECT scope FROM public.scorekeeper_operator_assignments WHERE operator_id=$1 AND event_slug=$2 AND game_number=$3 AND capture_id=$4 FOR SHARE',[b.operatorId,s.eventSlug,s.gameNumber,s.captureId]));return !!a&&assignmentScopeDigest(a.scope)===assignmentScopeDigest(b.scope);
+  }});
+  return result.status===200?{status:200,body:{ok:true,receiptId:result.receiptId,revision:result.revision,idempotencyKey:p.idempotencyKey,payloadDigest:p.payloadDigest,proof:p.proof}}:denied(result.status);
+ }catch{return denied(503);}finally{tx?.release();}};
 }

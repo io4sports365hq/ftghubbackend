@@ -18,5 +18,7 @@ A separate source attestor role re-observes the accepted chain, exact aggregate 
 
 The two additional relations and optional #3 transaction hook are incremental source review scope, not approved schema or route activation. Actual trusted publish-UI proof transport/freeze, operator/device completeness attestation, independent mapping/attestor provisioning, legacy route retirement, cross-branch #109 invalidation and physical/recovery acceptance remain mandatory. The new fixture uses disposable schema and synthetic data only; no production publication occurs. A final accepted journal and an empty queue alone do not prove device completeness.
 
+An explicit unregistered source service handler now authorizes the exact bound publish scope with the existing #3 credential/session/assignment and publish budget, checks the payload digest and acknowledged head proof, rechecks the assignment digest under transaction lock, and returns only the exact receipt/revision/proof/payload digest/idempotency key after the atomic commit. Legacy publication endpoints remain untouched.
+
 No production migration, credentials, source writes, actual data, provider setting, domain or deployment is authorized. Existing publishing remains unchanged.
 
