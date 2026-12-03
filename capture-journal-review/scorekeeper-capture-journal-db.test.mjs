@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {createHash} from 'node:crypto';
+import {IncomingMessage} from 'node:http';
+import {Socket} from 'node:net';
 import {createCaptureJournal,JOURNAL_ROLE} from './scorekeeper-capture-journal.proposed.js';
 import {captureOwnerKey,assignmentScopeDigest,createScopedCaptureJournal} from './scorekeeper-capture-authority.proposed.js';
 const database='scorekeeper_journal_fixture',branch='br-fictional-source-journal',password='fictional-ci-only-password';
@@ -71,7 +73,7 @@ test('real PostgreSQL journal accepts exact commands, durable retries, ordered c
   }
   await admin.query('INSERT INTO ftg_games(event_id,game_number,external_game_id) VALUES($1,$2,$3)',[scope.eventId,prior.gameNumber,prior.captureId]);
   const scoped=createScopedCaptureJournal({enabled:true,credential,identityClient:writer,connect:()=>writer.connect(),expectedDatabase:database,expectedBranch:branch,limits:{open:10,append:8}});
-  const scopedReq=(command,slot=local,headers={})=>({method:'POST',headers:{'x-ftg-publish-token':credential,'x-ftg-operator-session':session,...headers},body:{scope:slot,...(command?{command}:{})}});
+  const scopedReq=(command,slot=local,headers={})=>{const request=new IncomingMessage(new Socket());request.method='POST';request.headers={'x-ftg-publish-token':credential,'x-ftg-operator-session':session,...headers};assert.equal(Object.hasOwn(request,'headers'),false);request.body={scope:slot,...(command?{command}:{})};return request;};
   assert.equal(await scoped.open(scopedReq(undefined,local,{'x-ftg-publish-token':'invalid'})),null);
   assert.equal(await scoped.open(scopedReq(undefined,local,{'x-ftg-operator-session':'invalid'})),null);
   assert.equal(await scoped.open(scopedReq(undefined,{...local,ownerKey:'wrong'})),null);

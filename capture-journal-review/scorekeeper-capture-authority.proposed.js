@@ -78,7 +78,9 @@ export function createScopedCaptureJournal({enabled=false,credential,identityCli
  const invoke=(action,req)=>{
   if(enabled!==true||req?.method!=='POST'||!plain(req.body)||Object.keys(req.body).length!==(action==='open'?1:2)||!plain(req.body.scope)||action==='append'&&!plain(req.body.command)||Buffer.byteLength(JSON.stringify(req.body))>16000)return null;
   const {eventSlug,gameNumber,captureId}=req.body.scope;
-  return journal[action]({...req,captureAction:action,body:{...req.body,binding:{eventSlug,gameNumber,captureId}}});
+  // Node IncomingMessage headers are an inherited accessor, not an own field.
+  // Pass the exact header object explicitly, never spread the network request.
+  return journal[action]({method:req.method,headers:req.headers,captureAction:action,body:{...req.body,binding:{eventSlug,gameNumber,captureId}}});
  };
  return Object.freeze({open:req=>invoke('open',req),append:req=>invoke('append',req)});
 }
