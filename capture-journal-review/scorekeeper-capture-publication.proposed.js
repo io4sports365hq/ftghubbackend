@@ -51,7 +51,11 @@ async function readFinalJournal(tx,slot,assigned){
  }
  if(digest!==head.journalDigest||active.length>5000||active.findLast(e=>e.type==='game_status')?.subtype!=='final'||!scoreOk()||!active.some(e=>!['game_status','opponent_score'].includes(e.type)))return null;
  const byId=new Map(m.roster.map(id=>[id,stats()]));let ourScore=0,homeFouls=0;
- for(const e of active){const p=byId.get(e.details.playerId);switch(e.type){case 'shot':case 'free_throw':if(!p)return null;p.pts+=e.points;ourScore+=e.points;if(e.type==='free_throw')p[e.result==='made'?'ftm':'ftx']++;break;case 'rebound':if(p)p.reb++;break;case 'ast':case 'stl':case 'blk':if(!p)return null;p[e.type]++;break;case 'turnover':if(!p)return null;p.turnovers++;break;case 'foul':homeFouls++;if(p)p.fouls++;break;}}
+ for(const e of active){const p=byId.get(e.details.playerId);switch(e.type){case 'shot':case 'free_throw':if(!p)return null;p.pts+=e.points;ourScore+=e.points;if(e.type==='free_throw')p[e.result==='made'?'ftm':'ftx']++;break;case 'rebound':if(p)p.reb++;break;case 'ast':case 'stl':case 'blk':if(!p)return null;p[e.type]++;break;case 'turnover':
+  // The validated team event remains in the canonical operations. Only
+  // individual turnovers belong in the player publication rows.
+  if(e.subtype==='Shot Clock Violation'){if(p)return null;break}
+  if(!p)return null;p.turnovers++;break;case 'foul':homeFouls++;if(p)p.fouls++;break;}}
  if(!Number.isSafeInteger(ourScore)||ourScore>9999)return null;
  const players=assigned.roster.map((p,i)=>({...p,...byId.get(m.roster[i])}));
  return {head,operations,proof:{operationCount:head.operationCount,journalDigest:head.journalDigest,lastOperationReceiptId:rows.at(-1).receiptId},ourScore,opponentScore:finalScore(),homeFouls,players,assigned};

@@ -17,11 +17,14 @@ const bindingSQL=`SELECT event_id::text AS "eventId",game_number AS "gameNumber"
 const parameters=b=>[b.eventId,b.gameNumber,b.captureId];
 const mappingOk=(m,b,now)=>m&&parameters(m).every((x,i)=>x===parameters(b)[i])&&[m.gameId,m.organizationId,m.teamSeasonId].every(v=>typeof v==='string'&&ID.test(v))&&m.revokedAt===null&&typeof m.reviewReference==='string'&&m.reviewReference.trim()!==''&&Number.isFinite(new Date(m.reviewedAt).getTime())&&new Date(m.reviewedAt).getTime()<=now&&m.assignmentDigest===assignmentScopeDigest(b.scope)&&Array.isArray(m.roster)&&m.roster.length===b.scope.roster.length&&m.roster.length>0&&m.roster.length<=200&&new Set(m.roster).size===m.roster.length&&m.roster.every(v=>typeof v==='string'&&ID.test(v));
 const mapStamp=m=>stable({eventId:m.eventId,gameNumber:m.gameNumber,captureId:m.captureId,gameId:m.gameId,organizationId:m.organizationId,teamSeasonId:m.teamSeasonId,assignmentDigest:m.assignmentDigest,roster:m.roster,reviewReference:m.reviewReference,reviewedAt:new Date(m.reviewedAt).toISOString()});
-const subtypes={shot:['2pt','3pt'],free_throw:[null],rebound:['team','oreb','dreb'],ast:[null],stl:[null],blk:[null],turnover:['bad pass','lost ball','travel','offensive','Other','3-Second-Violation'],foul:['Shooting','Reach','Block','Charge-Offensive','Loose Ball','Technical','Bench Technical','Other'],lineup:['set'],substitution:[null],ejection:['player','coach'],timeout:['game'],clock:['set','start','pause','adjust'],period_change:['H1','H2','OT'],game_status:['final','unfinal'],opponent_score:['final','halftime']};
+const subtypes={shot:['2pt','3pt'],free_throw:[null],rebound:['team','oreb','dreb'],ast:[null],stl:[null],blk:[null],turnover:['bad pass','lost ball','travel','offensive','Other','3-Second-Violation','Shot Clock Violation'],foul:['Shooting','Reach','Block','Charge-Offensive','Loose Ball','Technical','Bench Technical','Other'],lineup:['set'],substitution:[null],ejection:['player','coach'],timeout:['game'],clock:['set','start','pause','adjust'],period_change:['H1','H2','OT'],game_status:['final','unfinal'],opponent_score:['final','halftime']};
 
 export function normalizeRosterCommand(command,roster){
  if(command?.kind==='undo')return command;
  const e=command?.value,d=e?.details;if(command?.kind!=='record'||!plain(d)||!Object.hasOwn(subtypes,e.type)||!subtypes[e.type].includes(e.subtype))return null;
+ // A team violation has no player or other attribution, even on undo replay.
+ if(e.type==='turnover'&&e.subtype==='Shot Clock Violation')
+  return e.points===0&&e.result==='recorded'&&Reflect.ownKeys(d).length===0?command:null;
  const needPlayer=['shot','free_throw','ast','stl','blk','turnover'].includes(e.type)||e.type==='rebound'&&e.subtype!=='team'||e.type==='foul'&&e.subtype!=='Bench Technical'||e.type==='ejection'&&e.subtype==='player';
  const allowed=id=>typeof id==='string'&&roster.includes(id);
  if(needPlayer&&!allowed(d.playerId))return null;
